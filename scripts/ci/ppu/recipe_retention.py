@@ -303,11 +303,15 @@ def retain(environ) -> None:
                 and _is_safe_relative_regular_file(source_dir, path)
             )
         if index["tier"] == "light_perf":
-            for results_root in (source_dir / "results", *source_dir.glob("ranks/rank-*/results")):
+            for results_root in (
+                source_dir / "results",
+                *source_dir.glob("ranks/rank-*/results"),
+            ):
                 for path in sorted(results_root.glob("one-batch-*/*")):
-                    if path.suffix in (".jsonl", ".log") and _is_safe_relative_regular_file(
-                        source_dir, path
-                    ):
+                    if path.suffix in (
+                        ".jsonl",
+                        ".log",
+                    ) and _is_safe_relative_regular_file(source_dir, path):
                         entries.append(path.relative_to(source_dir).as_posix())
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
             staging = Path(staging_dir)
@@ -318,7 +322,9 @@ def retain(environ) -> None:
                 source = source_dir / relative_path
                 name = (
                     relative_path
-                    if relative_path.startswith(("results/evalscope/", "results/one-batch-", "ranks/"))
+                    if relative_path.startswith(
+                        ("results/evalscope/", "results/one-batch-", "ranks/")
+                    )
                     else source.name
                 )
                 try:
