@@ -6,8 +6,13 @@ import torch
 
 from sglang.srt.arg_groups import mega_moe_hook
 from sglang.srt.layers.moe import mega_moe_sm80
+from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import w8a8_int8
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.models import deepseek_v4
+from sglang.srt.models.minimax_common import minimax_weight_loader
+from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,6 +20,25 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestSM80INT8MegaMoE(CustomTestCase):
+    def test_minimax_native_experts_skip_the_swizzled_deepgemm_runner(self):
+        method = w8a8_int8.W8A8Int8MoEMethod(W8A8Int8Config({}))
+        config = MoeRunnerConfig(gemm1_alpha=1.702, gemm1_clamp_limit=7.0)
+        with (
+            patch.object(w8a8_int8, "_is_sail", True),
+            patch.object(w8a8_int8, "get_device_sm", return_value=80),
+            patch.object(
+                w8a8_int8,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.DEEP_GEMM,
+            ),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.MEGAMOE,
+            ),
+        ):
+            method.create_moe_runner(None, config)
+        self.assertIsNone(method.get_moe_runner_backend(None))
+
     def test_startup_validates_eager_decode_capacity(self):
         cfg = SimpleNamespace(
             moe_a2a_backend="megamoe",
@@ -147,6 +171,65 @@ class TestSM80INT8MegaMoE(CustomTestCase):
         transform.assert_called_once()
         self.assertIn("cannot be exported", experts._weight_export_error)
         self.assertIn("Online weight updates", experts._derived_weight_cache_error)
+
+    def test_minimax_vl_requires_every_channel_scale_before_packing(self):
+        model = MiniMaxM3SparseForConditionalGeneration.__new__(
+            MiniMaxM3SparseForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            encoder_only=False,
+            text_config=SimpleNamespace(
+                num_local_experts=1,
+                num_hidden_layers=1,
+                hidden_size=8,
+                intermediate_size=4,
+            ),
+        )
+        model.model = SimpleNamespace(start_layer=0, end_layer=1)
+        model.num_fused_shared_experts = 0
+        model.quant_config = W8A8Int8Config({})
+        prefix = "model.layers.0.mlp.experts."
+        params = {}
+        weights = []
+        for shard, shape in (("w1", (4, 8)), ("w2", (8, 4)), ("w3", (4, 8))):
+            packed = "w2" if shard == "w2" else "w13"
+            for suffix, tensor in (
+                ("weight", torch.zeros(shape, dtype=torch.int8)),
+                ("weight_scale", torch.ones(shape[0])),
+            ):
+                param = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+                param.weight_loader = Mock()
+                params[f"{prefix}{packed}_{suffix}"] = param
+                weights.append(
+                    (
+                        f"language_model.model.layers.0.block_sparse_moe.experts.0.{shard}.{suffix}",
+                        tensor,
+                    )
+                )
+        with (
+            patch.object(model, "named_parameters", return_value=params.items()),
+            patch.object(
+                minimax_weight_loader,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, device_sm=80),
+            ),
+            patch.object(minimax_weight_loader, "get_moe_a2a_backend") as backend,
+        ):
+            backend.return_value.is_megamoe.return_value = True
+            with self.assertRaisesRegex(ValueError, "missing expert shards"):
+                model.load_weights(weights[:-1])
+            self.assertFalse(
+                hasattr(
+                    params[prefix + "w13_weight"], "_sm80_int8_checkpoint_validated"
+                )
+            )
+            model.load_weights(weights)
+            self.assertTrue(
+                params[prefix + "w13_weight"]._sm80_int8_checkpoint_validated
+            )
+            scale = params[prefix + "w2_weight_scale"].weight_loader.call_args.args[1]
+            self.assertEqual(scale.shape, (8, 1))
 
     def test_shared_expert_fusion_respects_projection_precision(self):
         prefix = "model.layers.0.mlp.shared_experts"

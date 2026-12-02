@@ -47,6 +47,7 @@ def run_sm80_mega_routed(
     hidden_size: int,
     activation: str,
     activation_clamp: Optional[float] = None,
+    activation_alpha: Optional[float] = None,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -75,6 +76,11 @@ def run_sm80_mega_routed(
         activation=activation,
         activation_clamp=activation_clamp,
         fast_math=True,
+        **(
+            {"activation_alpha": activation_alpha}
+            if activation_alpha is not None
+            else {}
+        ),
     )
     return y
 
@@ -126,3 +132,47 @@ def validate_sm80_int8_expert_tensor(
         f"PPU SM80 INT8 MegaMoE expected {name} to be {expected}, "
         f"got {tensor.dtype} with shape {tuple(tensor.shape)}."
     )
+
+
+class SM80Int8ExpertShards:
+    """Check all routed checkpoint shards before the EP loader packs local weights."""
+
+    def __init__(self, params, hidden_size, intermediate_size, num_experts):
+        self.params = params
+        self.gate_shape = (intermediate_size, hidden_size)
+        self.num_experts = num_experts
+        self.seen = {
+            name: set()
+            for name in params
+            if name.endswith(
+                (
+                    ".experts.w13_weight",
+                    ".experts.w2_weight",
+                    ".experts.w13_weight_scale",
+                    ".experts.w2_weight_scale",
+                )
+            )
+        }
+
+    def validate(self, name, tensor, expert_id, shard_id):
+        if name in self.seen:
+            tensor = validate_sm80_int8_expert_tensor(
+                name,
+                tensor,
+                self.gate_shape[::-1] if shard_id == "w2" else self.gate_shape,
+                is_scale=name.endswith("_scale"),
+            )
+            self.seen[name].add((expert_id, shard_id))
+        return tensor
+
+    def finish(self):
+        for name, shards in self.seen.items():
+            expected = self.num_experts * (2 if ".experts.w13_" in name else 1)
+            if len(shards) != expected:
+                raise ValueError(
+                    f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
+                    f"for {name}: loaded {len(shards)} of {expected}."
+                )
+        for name in self.seen:
+            if name.endswith(".experts.w13_weight"):
+                self.params[name]._sm80_int8_checkpoint_validated = True

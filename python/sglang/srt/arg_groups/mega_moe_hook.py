@@ -129,12 +129,19 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     model_config = model_config_of(server_args)
     if sm80_int8:
         if not (
-            model_config.hf_config.model_type == "deepseek_v41"
+            (
+                model_config.hf_config.model_type == "deepseek_v41"
+                or model_config.hf_config.architectures[0]
+                in (
+                    "MiniMaxM3SparseForCausalLM",
+                    "MiniMaxM3SparseForConditionalGeneration",
+                )
+            )
             and model_config.quantization == "w8a8_int8"
             and not model_config.is_fp4_experts
         ):
             raise ValueError(
-                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 "
+                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 or MiniMax-M3 "
                 "with INT8 experts and --quantization w8a8_int8."
             )
         from sglang.srt.layers.moe.mega_moe_sm80 import (

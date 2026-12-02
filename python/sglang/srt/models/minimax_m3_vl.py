@@ -29,6 +29,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_common.utils import quant_blocks_shared_experts_fusion
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
+    minimax_sm80_expert_shards,
     mxfp8_linear_scale_alias,
     remap_llm_compressor_nvfp4_expert,
 )
@@ -376,6 +377,12 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         )
 
         params_dict = dict(self.named_parameters())
+        int8_shards = minimax_sm80_expert_shards(
+            params_dict,
+            self.config.text_config,
+            self.quant_config,
+            self.num_fused_shared_experts,
+        )
         vit_qkv_weights: dict = {}
         vit_qkv_biases: dict = {}
 
@@ -392,6 +399,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                     params_dict,
                     llm_stacked_params_mapping,
                     expert_params_mapping,
+                    int8_shards,
                 )
                 continue
 
@@ -399,6 +407,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
             )
 
+        if int8_shards is not None:
+            int8_shards.finish()
         merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
         build_minimax_fused_qkv_index(self)
@@ -410,6 +420,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         params_dict: dict,
         llm_stacked_params_mapping: list,
         expert_params_mapping: list,
+        int8_shards=None,
     ) -> None:
         if "block_sparse_moe" in name:
             name = name.replace("block_sparse_moe", "mlp")
@@ -471,6 +482,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             if new_name not in params_dict:
                 continue
             param = params_dict[new_name]
+            if int8_shards is not None:
+                loaded_weight = int8_shards.validate(
+                    new_name, loaded_weight, expert_id, shard_id
+                )
             param.weight_loader(
                 param,
                 loaded_weight,

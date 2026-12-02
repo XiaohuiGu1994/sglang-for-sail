@@ -112,7 +112,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.mega_moe_sm80 import validate_sm80_int8_expert_tensor
+from sglang.srt.layers.moe.mega_moe_sm80 import SM80Int8ExpertShards
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
     should_skip_post_experts_all_reduce,
@@ -5959,25 +5959,19 @@ class DeepseekV4ForCausalLM(
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
         )
-        int8_expert_shards = {}
+        int8_expert_shards = None
         if (
             _is_sail
             and get_device_sm() == 80
             and isinstance(self.quant_config, W8A8Int8Config)
             and get_moe_a2a_backend().is_megamoe()
         ):
-            int8_expert_shards = {
-                name: set()
-                for name in params_dict
-                if name.endswith(
-                    (
-                        ".experts.w13_weight",
-                        ".experts.w2_weight",
-                        ".experts.w13_weight_scale",
-                        ".experts.w2_weight_scale",
-                    )
-                )
-            }
+            int8_expert_shards = SM80Int8ExpertShards(
+                params_dict,
+                self.config.hidden_size,
+                self.config.moe_intermediate_size,
+                self.config.n_routed_experts + self.num_fused_shared_experts,
+            )
 
         if is_wint4afp8_or_wint4a16_config(self.quant_config):
             expert_params_mapping += FusedMoE.make_expert_input_scale_params_mapping(
@@ -6151,21 +6145,9 @@ class DeepseekV4ForCausalLM(
                                 continue
                             param = params_dict[resolved_name]
                             weight_loader = param.weight_loader
-                            if resolved_name in int8_expert_shards:
-                                weight_shape = (
-                                    self.config.moe_intermediate_size,
-                                    self.config.hidden_size,
-                                )
-                                if shard_id == "w2":
-                                    weight_shape = weight_shape[::-1]
-                                loaded_weight = validate_sm80_int8_expert_tensor(
-                                    name,
-                                    loaded_weight,
-                                    weight_shape,
-                                    is_scale=resolved_name.endswith("_scale"),
-                                )
-                                int8_expert_shards[resolved_name].add(
-                                    (expert_id, shard_id)
+                            if int8_expert_shards is not None:
+                                loaded_weight = int8_expert_shards.validate(
+                                    resolved_name, loaded_weight, expert_id, shard_id
                                 )
                             maybe_executor_submit(
                                 executor=executor,
@@ -6320,17 +6302,8 @@ class DeepseekV4ForCausalLM(
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
-        num_experts = self.config.n_routed_experts + self.num_fused_shared_experts
-        for name, shards in int8_expert_shards.items():
-            expected = num_experts * (2 if ".experts.w13_" in name else 1)
-            if len(shards) != expected:
-                raise ValueError(
-                    f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
-                    f"for {name}: loaded {len(shards)} of {expected}."
-                )
-        for name in int8_expert_shards:
-            if name.endswith(".experts.w13_weight"):
-                params_dict[name]._sm80_int8_checkpoint_validated = True
+        if int8_expert_shards is not None:
+            int8_expert_shards.finish()
 
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()

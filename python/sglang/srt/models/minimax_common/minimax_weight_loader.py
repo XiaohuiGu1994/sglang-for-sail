@@ -6,6 +6,28 @@ from typing import Tuple
 
 import torch
 
+from sglang.srt.layers.moe.mega_moe_sm80 import SM80Int8ExpertShards
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.runtime_context import get_platform
+
+
+def minimax_sm80_expert_shards(params, config, quant_config, num_fused_shared_experts):
+    platform = get_platform()
+    if (
+        platform.is_sail
+        and platform.device_sm == 80
+        and quant_config is not None
+        and quant_config.get_name() == "w8a8_int8"
+        and get_moe_a2a_backend().is_megamoe()
+    ):
+        return SM80Int8ExpertShards(
+            params,
+            config.hidden_size,
+            config.intermediate_size,
+            config.num_local_experts + num_fused_shared_experts,
+        )
+    return None
+
 
 def mxfp8_linear_scale_alias(name: str, params_dict: dict) -> str:
     """Newer Quark exports name the MXFP8 [1, 32] e8m0 scale of a linear layer

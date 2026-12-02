@@ -475,6 +475,12 @@ class CaptureNorm(nn.Module):
 
 class TestMiniMaxM31Forward(CustomTestCase):
     def test_ppu_fp8_megamoe_preserves_oai_routing_and_idle_collective(self):
+        self._check_ppu_megamoe_forward("fp8xfp8_channelwise", 89)
+
+    def test_ppu_int8_megamoe_preserves_oai_routing_and_idle_collective(self):
+        self._check_ppu_megamoe_forward("int8xint8", 80)
+
+    def _check_ppu_megamoe_forward(self, precision, sm):
         from sglang.srt.layers.moe import mega_moe
         from sglang.srt.runtime_context import get_context, get_parallel
 
@@ -495,11 +501,12 @@ class TestMiniMaxM31Forward(CustomTestCase):
             num_shared_experts,
             mma_type,
             activation,
-            quantization,
+            quantization=None,
         ):
+            buffer_type = "int8xint8" if sm == 80 else "fp8xfp8"
             self.assertEqual(
                 (mma_type, quantization, activation),
-                ("fp8xfp8", "channelwise", "swiglu_oai"),
+                (buffer_type, None if sm == 80 else "channelwise", "swiglu_oai"),
             )
             return SimpleNamespace(
                 x=torch.empty(cap, hidden, dtype=torch.float8_e4m3fn),
@@ -521,7 +528,9 @@ class TestMiniMaxM31Forward(CustomTestCase):
             group_size,
             mma_type,
         ):
-            self.assertEqual((mma_type, group_size), ("fp8xfp8", 0))
+            self.assertEqual(
+                (mma_type, group_size), ("int8xint8" if sm == 80 else "fp8xfp8", 0)
+            )
             self.assertEqual(ids.dtype, torch.int64)
             self.assertEqual(weights.dtype, torch.float32)
             self.assertTrue(torch.isfinite(x).all())
@@ -533,7 +542,7 @@ class TestMiniMaxM31Forward(CustomTestCase):
             buf_ids[:num_tokens].copy_(ids)
             buf_weights[:num_tokens].copy_(weights)
 
-        def fp8_kernel(
+        def routed_kernel(
             y, l1, l2, buf, *, activation, activation_clamp, activation_alpha, fast_math
         ):
             self.assertEqual(activation, "swiglu_oai")
@@ -549,10 +558,13 @@ class TestMiniMaxM31Forward(CustomTestCase):
 
         deep_gemm.get_symm_buffer_for_mega_moe = make_buffer
         deep_gemm.mega_moe_pre_dispatch = pre_dispatch
-        deep_gemm.fp8_fp8_mega_moe = fp8_kernel
+        if sm == 80:
+            deep_gemm.int8_int8_mega_moe = routed_kernel
+        else:
+            deep_gemm.fp8_fp8_mega_moe = routed_kernel
 
         def unexpected_kernel(*args, **kwargs):
-            self.fail("FP8 experts must select the FP8 kernel")
+            self.fail(f"unexpected kernel for {precision} experts")
 
         deep_gemm.fp4_fp4_mega_moe = unexpected_kernel
         deep_gemm.fp8_fp4_mega_moe = unexpected_kernel
@@ -561,10 +573,14 @@ class TestMiniMaxM31Forward(CustomTestCase):
             num_experts=2,
             _mega_moe_weights_built=True,
             _mega_moe_nvfp4=False,
-            _mega_moe_mma_type="fp8xfp8_channelwise",
+            _mega_moe_mma_type=precision,
             _minimax_activation="swigluoai",
             mega_l1_weights=(),
             mega_l2_weights=(),
+            w13_weight=(),
+            w13_weight_scale=(),
+            w2_weight=(),
+            w2_weight_scale=(),
         )
         moe = SimpleNamespace(
             experts=experts,
@@ -589,7 +605,7 @@ class TestMiniMaxM31Forward(CustomTestCase):
         with (
             patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
             patch.object(mega_moe, "_is_sail", True),
-            patch.object(mega_moe, "_device_sm", 89),
+            patch.object(mega_moe, "_device_sm", sm),
             patch.object(mega_moe, "_mega_moe_max_num_sms", return_value=None),
             patch.object(
                 mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,

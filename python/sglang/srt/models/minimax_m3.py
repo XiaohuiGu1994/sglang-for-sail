@@ -112,6 +112,7 @@ from sglang.srt.models.deepseek_common.utils import (
     tiny_router_gemm_max_tokens,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
+    minimax_sm80_expert_shards,
     mxfp8_linear_scale_alias,
     remap_llm_compressor_nvfp4_expert,
 )
@@ -551,7 +552,8 @@ class MiniMaxM3MoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         valid_rows = None
         if (
-            getattr(self.experts, "_mega_moe_mma_type", None) == "fp8xfp8_channelwise"
+            getattr(self.experts, "_mega_moe_mma_type", None)
+            in ("fp8xfp8_channelwise", "int8xint8")
             and forward_batch.num_token_non_padded is not None
         ):
             # Graph replay keeps the bucket size but changes the live prefix.
@@ -2209,6 +2211,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         )
 
         params_dict = dict(self.named_parameters())
+        int8_shards = minimax_sm80_expert_shards(
+            params_dict, self.config, self.quant_config, self.num_fused_shared_experts
+        )
         loaded_params: Set[str] = set()
         # minimax_m3_nvfp4 reads weight_global_scale itself; remapping it inverts the scale twice.
         # The Quark remap and scale alias below are ROCm-only, like Quark's MXFP8 loading.
@@ -2282,6 +2287,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
                     param = params_dict[name]
                     weight_loader = param.weight_loader
+                    if int8_shards is not None:
+                        loaded_weight = int8_shards.validate(
+                            name, loaded_weight, expert_id, shard_id
+                        )
                     weight_loader(
                         param,
                         loaded_weight,
@@ -2317,6 +2326,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
 
+        if int8_shards is not None:
+            int8_shards.finish()
         # Run before the loader's process pass: the raw fp8 weight + uint8 scale are
         # final here (mxfp8 post-process only derives the packed scale, not these).
         build_minimax_fused_qkv_index(self)
