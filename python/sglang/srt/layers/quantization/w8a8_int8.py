@@ -237,6 +237,11 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config: W8A8Int8Config):
         self.quant_config = quant_config
+        self.use_sail_mega_moe = False
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import selected
+
+            self.use_sail_mega_moe = selected()
 
     def create_weights(
         self,
@@ -300,7 +305,22 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         w2_input_scale = None
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_sail_mega_moe:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                restore_weights_before_loading,
+            )
+
+            restore_weights_before_loading(layer)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_sail_mega_moe:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                process_weights_after_loading,
+            )
+
+            process_weights_after_loading(layer)
+            return
         if _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
         else:
@@ -317,6 +337,9 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self.use_sail_mega_moe:
+            self.runner = None
+            return
         # Other platforms keep the existing Triton INT8 path; SAIL DeepEP must use
         # a compatible runner, and the SAIL package owns that choice.
         moe_runner_backend = MoeRunnerBackend.TRITON
@@ -345,6 +368,8 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> torch.Tensor:
+        if self.use_sail_mega_moe:
+            raise RuntimeError("Prepared INT8 MegaMoE weights require the MegaMoE path")
         from sglang.srt.layers.moe.token_dispatcher import (
             DispatchOutputChecker,
             StandardCombineInput,

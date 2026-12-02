@@ -126,6 +126,12 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
 
 
 def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
+    if _is_sail and mma_type == "fp8xfp8":
+        from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+            check_shapes,
+        )
+
+        return check_shapes(hidden, intermediate)
     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
     # from token TMA loads, so intermediate % 128 suffices, including V4.1
@@ -283,6 +289,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_execution
+
+        validate_execution(moe.experts, capturing=get_is_capture_mode())
     if not is_mega_moe_experts_ready(moe.experts):
         return False
     if get_is_capture_mode():
@@ -294,6 +304,8 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     else:
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if _is_sail:
+        validate_execution(moe.experts, max_tokens_per_rank, cap, capturing=False)
     if max_tokens_per_rank <= cap:
         if _is_sail:
             from sglang.srt.hardware_backend.sail.moe.mega_moe import _log_mega_moe_hit
@@ -338,6 +350,16 @@ def forward_mega_moe(
         )
 
     num_tokens = hidden_states.shape[0]
+    valid_rows = None
+    if _is_sail and getattr(moe.experts, "_mega_moe_mma_type", None) == "fp8xfp8":
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import mask_fp8_input
+
+        bound = (
+            forward_batch.moe_num_token_non_padded()
+            if forward_batch is not None
+            else None
+        )
+        hidden_states, valid_rows = mask_fp8_input(moe.experts, hidden_states, bound)
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         moe.alt_stream is not None
@@ -372,6 +394,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            valid_rows=valid_rows,
         )
 
     if fork_mega_moe:
@@ -379,6 +402,8 @@ def forward_mega_moe(
 
     if shared_output is not None:
         y.add_(shared_output)
+    if valid_rows is not None:
+        y.masked_fill_(~valid_rows[:, None], 0)
     return y
 
 
@@ -497,6 +522,7 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    valid_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -542,6 +568,10 @@ def _run_mega_routed(
     else:
         topk_ids = None
         topk_weights = None
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import mask_routes
+
+        topk_ids, topk_weights = mask_routes(topk_ids, topk_weights, valid_rows)
     if routing is None:
         routed_scaling_factor = (
             1.0
@@ -606,6 +636,7 @@ def run_mega_routed_experts(
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
     activation: str = "swiglu",
+    activation_alpha: Optional[float] = None,
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
@@ -630,7 +661,10 @@ def run_mega_routed_experts(
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
             activation=activation,
+            activation_alpha=activation_alpha,
             num_shared_experts=num_shared_experts,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
             routing_in_buffer=routing_in_buffer,
             buf=buf,
             eplb_load_row=eplb_load_row,

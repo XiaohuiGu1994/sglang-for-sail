@@ -543,9 +543,22 @@ class MiniMaxM3MoE(nn.Module):
 
         if not is_mega_moe_experts_ready(self.experts):
             raise RuntimeError(
-                "M3.1 NVFP4 MegaMoE weights are not ready on this device"
+                "M3.1 MegaMoE weights are not ready on this device"
+                if get_platform().is_sail
+                else "M3.1 NVFP4 MegaMoE weights are not ready on this device"
             )
         num_tokens = hidden_states.shape[0]
+        valid_rows = None
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                mask_fp8_input,
+                validate_execution,
+            )
+
+            validate_execution(self.experts)
+            hidden_states, valid_rows = mask_fp8_input(
+                self.experts, hidden_states, forward_batch.num_token_non_padded
+            )
         # Overlap with the router and MegaMoE in any capture. Breakable capture
         # joins forked streams before each segment ends, so a break stays correct.
         fork_shared = (
@@ -573,6 +586,10 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+            if valid_rows is not None:
+                from sglang.srt.hardware_backend.sail.moe.mega_moe import mask_routes
+
+                topk_ids, topk_weights = mask_routes(topk_ids, topk_weights, valid_rows)
         if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
             if not num_tokens:
                 return hidden_states
@@ -589,8 +606,17 @@ class MiniMaxM3MoE(nn.Module):
             num_tokens=num_tokens,
             activation=self.experts._minimax_activation,
             activation_clamp=self.config.swiglu_limit,
+            **(
+                {"activation_alpha": self.config.swiglu_alpha}
+                if get_platform().is_sail
+                and self.experts._minimax_activation == "swigluoai"
+                else {}
+            ),
         )
-        return self._add_shared(output, shared, fork_shared)
+        output = self._add_shared(output, shared, fork_shared)
+        if valid_rows is not None:
+            output.masked_fill_(~valid_rows[:, None], 0)
+        return output
 
     def _add_shared(
         self,

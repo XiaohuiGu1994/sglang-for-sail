@@ -55,6 +55,13 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
         self.use_flashinfer_trtllm = get_moe_runner_backend().is_flashinfer_trtllm()
+        self.use_ppu_mega_moe = _is_sail and get_moe_a2a_backend().is_megamoe()
+        if self.use_ppu_mega_moe:
+            from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+                validate_quantization,
+            )
+
+            validate_quantization(weight_quant, input_quant)
 
         per_tensor = (
             self.weight_quant.strategy == QuantizationStrategy.TENSOR
@@ -96,6 +103,14 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         params_dtype = torch.float8_e4m3fn
+        if self.use_ppu_mega_moe:
+            from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+                configure_weights,
+            )
+
+            configure_weights(
+                layer, hidden_size, intermediate_size_per_partition, extra_weight_attrs
+            )
 
         if self.block_quant:
             assert self.weight_block_size is not None
@@ -243,7 +258,22 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             layer.w13_input_scale = None
             layer.w2_input_scale = None
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_ppu_mega_moe:
+            from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+                restore_weights_before_loading,
+            )
+
+            restore_weights_before_loading(layer)
+
     def process_weights_after_loading(self, layer: torch.nn.Module | FusedMoE) -> None:
+        if self.use_ppu_mega_moe:
+            from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+                prepare_weights,
+            )
+
+            prepare_weights(layer)
+            return
         # Fp8 moe kernels require a single activation scale.
         # We take the max of all the scales in case they differ.
         if self.static_input_scales:
@@ -355,6 +385,14 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self.use_ppu_mega_moe:
+            from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+                validate_runner,
+            )
+
+            validate_runner(moe_runner_config)
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
         # The SAIL engines' selection rules (DeepEP-family, opt-in) live with
         # them in the SAIL package; this chain only places the result.
@@ -408,8 +446,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
-
-        x = dispatch_output.hidden_states
+        if self.use_ppu_mega_moe:
+            raise RuntimeError(
+                "PPU FP8 MegaMoE weights must run through the model's MegaMoE "
+                "forward path; the ordinary MoE runner cannot consume this layout."
+            )
 
         moe_runner_config = self.moe_runner_config
 

@@ -85,14 +85,39 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
-    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+    remote_instance = parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+    sail = get_platform().is_sail
+    if sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_remote_loading,
+            validate_resolved_model,
+        )
+
+        validate_remote_loading(cfg, remote_instance)
+    if remote_instance:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    sm80_int8 = channelwise_fp8 = False
+    sail_budget = False
+    if sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import budget_policy
+
+        sm80_int8, channelwise_fp8 = validate_resolved_model(cfg, model_config)
+        sail_budget, _ = budget_policy(
+            model_arch,
+            require_eager_decode_bound=sm80_int8,
+            channelwise_fp8=channelwise_fp8,
+        )
+    if sail_budget or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch)
+        validate_mega_moe_token_budget(
+            server_args,
+            model_arch,
+            require_eager_decode_bound=sm80_int8,
+            ppu_channelwise_fp8=channelwise_fp8,
+        )
 
 
 def mega_moe_decode_tokens_per_rank(cfg) -> int:
@@ -162,25 +187,45 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
         )
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs,
+    model_label: str,
+    *,
+    require_eager_decode_bound: bool = False,
+    ppu_channelwise_fp8: bool = False,
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
     if get_platform().is_hip:
         return
+    strict_eager = eager_and_graph_budget = False
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import budget_policy
+
+        strict_eager, eager_and_graph_budget = budget_policy(
+            model_label,
+            require_eager_decode_bound=require_eager_decode_bound,
+            channelwise_fp8=ppu_channelwise_fp8,
+        )
 
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
+        if strict_eager and cfg.max_running_requests is None:
+            raise ValueError(
+                f"{model_label} MegaMoE needs --max-running-requests to bound eager decode / verify rows."
+            )
         if (
-            model_label == "KimiK31ForConditionalGeneration"
-            and cfg.max_running_requests is not None
-        ):
+            strict_eager or model_label == "KimiK31ForConditionalGeneration"
+        ) and cfg.max_running_requests is not None:
             # Kimi repacks its experts at load and has no oversized eager fallback.
             eager_requests = ceil_align(
-                cfg.max_running_requests // cfg.attn_dp_size,
+                max(1, cfg.max_running_requests // cfg.attn_dp_size)
+                if strict_eager
+                else cfg.max_running_requests // cfg.attn_dp_size,
                 cfg.tp_size // cfg.attn_dp_size,
             )
             tokens_per_request = (
@@ -188,6 +233,10 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 if cfg.speculative_algorithm
                 else 1
             )
+            if strict_eager and cfg.speculative_algorithm:
+                tokens_per_request = max(
+                    tokens_per_request, cfg.speculative_eagle_topk or 1
+                )
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if max_tokens_per_rank < decode_tokens:
             raise ValueError(
@@ -219,13 +268,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    if kimi or eager_and_graph_budget:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
+    if kimi:
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -254,7 +304,9 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        local_chunked_prefill_size = (
+            prefill_tokens if eager_and_graph_budget else cfg.chunked_prefill_size
+        )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"
