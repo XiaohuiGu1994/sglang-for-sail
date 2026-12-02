@@ -1,5 +1,4 @@
 import logging
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -552,13 +551,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
-        # A dense draft under target CP owns the full TP group. Allocate its
-        # per-rank KV heads in the same scope as weight loading and FA3.
-        with (
-            self._draft_context()
-            if self.draft_parallel_layout.disable_cp
-            else nullcontext()
-        ):
+        with self._draft_context():
             self._draft_worker.alloc_memory_pool(
                 memory_pool_config=memory_pool_config,
                 req_to_token_pool=req_to_token_pool,
